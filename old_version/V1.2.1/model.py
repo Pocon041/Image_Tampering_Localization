@@ -1,0 +1,863 @@
+"""
+模型模块 V1.2.1 - 基于DINOv3的图像篡改定位模型
+特性：边界检测分支 + SRM噪声分支 + 对比学习 + CRF后处理 + 自适应阈值
+"""
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from typing import List, Tuple, Optional
+import timm
+import numpy as np
+import cv2
+
+
+# ==================== SRM噪声分支 ====================
+
+class SRMConv(nn.Module):
+    """SRM (Steganalysis Rich Model) 滤波器 - 提取图像噪声特征"""
+    
+    def __init__(self):
+        super().__init__()
+        # 30个SRM滤波器核 (3个基础核 x 不同方向)
+        self.srm_kernels = self._get_srm_kernels()
+        
+        # 固定SRM滤波器权重
+        self.srm_conv = nn.Conv2d(3, 30, kernel_size=5, padding=2, bias=False)
+        self.srm_conv.weight.data = self.srm_kernels
+        self.srm_conv.weight.requires_grad = False
+        
+        # 噪声特征编码器
+        self.noise_encoder = nn.Sequential(
+            nn.Conv2d(30, 64, 3, padding=1),
+            nn.BatchNorm2d(64),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(64, 64, 3, padding=1),
+            nn.BatchNorm2d(64),
+            nn.ReLU(inplace=True),
+        )
+    
+    def _get_srm_kernels(self) -> torch.Tensor:
+        """生成30个SRM滤波器核"""
+        # 基础SRM滤波器
+        filter1 = np.array([
+            [0, 0, 0, 0, 0],
+            [0, -1, 2, -1, 0],
+            [0, 2, -4, 2, 0],
+            [0, -1, 2, -1, 0],
+            [0, 0, 0, 0, 0]
+        ], dtype=np.float32) / 4.0
+        
+        filter2 = np.array([
+            [-1, 2, -2, 2, -1],
+            [2, -6, 8, -6, 2],
+            [-2, 8, -12, 8, -2],
+            [2, -6, 8, -6, 2],
+            [-1, 2, -2, 2, -1]
+        ], dtype=np.float32) / 12.0
+        
+        filter3 = np.array([
+            [0, 0, 0, 0, 0],
+            [0, 0, 0, 0, 0],
+            [0, 1, -2, 1, 0],
+            [0, 0, 0, 0, 0],
+            [0, 0, 0, 0, 0]
+        ], dtype=np.float32)
+        
+        # 为每个RGB通道创建滤波器
+        kernels = []
+        for f in [filter1, filter2, filter3]:
+            for _ in range(10):  # 每个基础滤波器10个变体
+                # 添加随机旋转变体
+                k = np.rot90(f, k=np.random.randint(4))
+                if np.random.rand() > 0.5:
+                    k = np.fliplr(k)
+                kernel = np.stack([k, k, k], axis=0)  # (3, 5, 5)
+                kernels.append(kernel)
+        
+        kernels = np.stack(kernels, axis=0)  # (30, 3, 5, 5)
+        return torch.from_numpy(kernels).float()
+    
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """
+        Args:
+            x: 输入图像 (B, 3, H, W)
+        Returns:
+            noise_feat: 噪声特征 (B, 64, H, W)
+        """
+        noise = self.srm_conv(x)
+        noise_feat = self.noise_encoder(noise)
+        return noise_feat
+
+
+class NoiseBranch(nn.Module):
+    """噪声分支 - 提取并处理噪声特征"""
+    
+    def __init__(self, out_channels: int = 192):
+        super().__init__()
+        self.srm = SRMConv()
+        
+        # 下采样到与主分支特征相同的尺寸
+        self.downsample = nn.Sequential(
+            nn.Conv2d(64, 128, 3, stride=2, padding=1),  # /2
+            nn.BatchNorm2d(128),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(128, 128, 3, stride=2, padding=1),  # /4
+            nn.BatchNorm2d(128),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(128, out_channels, 3, stride=2, padding=1),  # /8
+            nn.BatchNorm2d(out_channels),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(out_channels, out_channels, 3, stride=2, padding=1),  # /16
+            nn.BatchNorm2d(out_channels),
+            nn.ReLU(inplace=True),
+        )
+    
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """
+        Args:
+            x: 输入图像 (B, 3, 448, 448)
+        Returns:
+            noise_feat: 噪声特征 (B, out_channels, 28, 28)
+        """
+        noise_feat = self.srm(x)  # (B, 64, 448, 448)
+        noise_feat = self.downsample(noise_feat)  # (B, out_channels, 28, 28)
+        return noise_feat
+
+
+# ==================== 注意力模块 ====================
+
+class ForgeryAwareAttention(nn.Module):
+    """篡改感知注意力模块"""
+    
+    def __init__(self, channels: int):
+        super().__init__()
+        
+        self.channel_attention = nn.Sequential(
+            nn.AdaptiveAvgPool2d(1),
+            nn.Conv2d(channels, channels // 4, 1),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(channels // 4, channels, 1),
+            nn.Sigmoid()
+        )
+        
+        self.spatial_attention = nn.Sequential(
+            nn.Conv2d(channels, channels // 4, 3, padding=1),
+            nn.BatchNorm2d(channels // 4),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(channels // 4, 1, 1),
+            nn.Sigmoid()
+        )
+        
+        self.boundary_conv = nn.Sequential(
+            nn.Conv2d(channels, channels, 3, padding=1, groups=channels),
+            nn.BatchNorm2d(channels),
+            nn.ReLU(inplace=True)
+        )
+    
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        ca = self.channel_attention(x)
+        x = x * ca
+        sa = self.spatial_attention(x)
+        x = x * sa
+        x = x + self.boundary_conv(x)
+        return x
+
+
+class CrossModalAttention(nn.Module):
+    """跨模态注意力 - 融合RGB特征和噪声特征"""
+    
+    def __init__(self, channels: int):
+        super().__init__()
+        self.query = nn.Conv2d(channels, channels // 4, 1)
+        self.key = nn.Conv2d(channels, channels // 4, 1)
+        self.value = nn.Conv2d(channels, channels, 1)
+        self.gamma = nn.Parameter(torch.zeros(1))
+    
+    def forward(self, rgb_feat: torch.Tensor, noise_feat: torch.Tensor) -> torch.Tensor:
+        """
+        Args:
+            rgb_feat: RGB特征 (B, C, H, W)
+            noise_feat: 噪声特征 (B, C, H, W)
+        Returns:
+            fused: 融合特征 (B, C, H, W)
+        """
+        B, C, H, W = rgb_feat.shape
+        
+        q = self.query(rgb_feat).view(B, -1, H * W).permute(0, 2, 1)  # (B, HW, C/4)
+        k = self.key(noise_feat).view(B, -1, H * W)  # (B, C/4, HW)
+        v = self.value(noise_feat).view(B, -1, H * W)  # (B, C, HW)
+        
+        attn = torch.bmm(q, k)  # (B, HW, HW)
+        attn = F.softmax(attn / (C // 4) ** 0.5, dim=-1)
+        
+        out = torch.bmm(v, attn.permute(0, 2, 1))  # (B, C, HW)
+        out = out.view(B, C, H, W)
+        
+        return rgb_feat + self.gamma * out
+
+
+# ==================== 边界检测分支 ====================
+
+class BoundaryDetectionBranch(nn.Module):
+    """边界检测辅助分支"""
+    
+    def __init__(self, in_channels: int = 768):
+        super().__init__()
+        
+        self.edge_conv = nn.Conv2d(in_channels, 64, 3, padding=1)
+        
+        self.boundary_encoder = nn.Sequential(
+            nn.Conv2d(64, 128, 3, padding=1),
+            nn.BatchNorm2d(128),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(128, 64, 3, padding=1),
+            nn.BatchNorm2d(64),
+            nn.ReLU(inplace=True),
+        )
+        
+        self.boundary_head = nn.Sequential(
+            nn.Conv2d(64, 32, 3, padding=1),
+            nn.BatchNorm2d(32),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(32, 1, 1),
+            nn.Sigmoid()
+        )
+        
+        self.boundary_proj = nn.Sequential(
+            nn.Conv2d(64, in_channels // 4, 1),
+            nn.BatchNorm2d(in_channels // 4),
+            nn.ReLU(inplace=True)
+        )
+    
+    def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        edge_feat = self.edge_conv(x)
+        boundary_feat = self.boundary_encoder(edge_feat)
+        boundary_pred = self.boundary_head(boundary_feat)
+        boundary_proj = self.boundary_proj(boundary_feat)
+        return boundary_pred, boundary_proj
+
+
+# ==================== 特征投影头（对比学习） ====================
+
+class ProjectionHead(nn.Module):
+    """对比学习投影头"""
+    
+    def __init__(self, in_channels: int, proj_dim: int = 128):
+        super().__init__()
+        self.proj = nn.Sequential(
+            nn.AdaptiveAvgPool2d(1),
+            nn.Flatten(),
+            nn.Linear(in_channels, 256),
+            nn.ReLU(inplace=True),
+            nn.Linear(256, proj_dim)
+        )
+    
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return F.normalize(self.proj(x), dim=-1)
+
+
+
+# ==================== 解码器 ====================
+
+class FeaturePyramidDecoderWithNoise(nn.Module):
+    """带噪声分支的特征金字塔解码器"""
+    
+    def __init__(self, in_channels: int = 768, noise_channels: int = 192, out_channels: int = 1, dropout: float = 0.1):
+        super().__init__()
+        
+        self.dropout = nn.Dropout2d(dropout)  # 空间Dropout
+        
+        # RGB特征融合层
+        self.rgb_fusion = nn.Sequential(
+            nn.Conv2d(in_channels * 3, in_channels, 1),
+            nn.BatchNorm2d(in_channels),
+            nn.ReLU(inplace=True)
+        )
+        
+        # 噪声特征投影
+        self.noise_proj = nn.Sequential(
+            nn.Conv2d(noise_channels, in_channels, 1),
+            nn.BatchNorm2d(in_channels),
+            nn.ReLU(inplace=True)
+        )
+        
+        # 跨模态注意力融合
+        self.cross_attn = CrossModalAttention(in_channels)
+        
+        # 边界检测分支
+        self.boundary_branch = BoundaryDetectionBranch(in_channels)
+        
+        # 边界特征融合层
+        self.boundary_fusion = nn.Conv2d(in_channels + in_channels // 4, in_channels, 1)
+        
+        # 渐进式上采样: 28 -> 56 -> 112 -> 224 -> 448
+        self.up1 = self._make_upsample_block(in_channels, 384, dropout)
+        self.up2 = self._make_upsample_block(384, 192, dropout)
+        self.up3 = self._make_upsample_block(192, 96, dropout)
+        self.up4 = self._make_upsample_block(96, 48, dropout)
+        
+        # 注意力模块
+        self.attention1 = ForgeryAwareAttention(192)
+        self.attention2 = ForgeryAwareAttention(96)
+        
+        # 主输出头
+        self.output_head = nn.Sequential(
+            nn.Conv2d(48, 32, 3, padding=1),
+            nn.BatchNorm2d(32),
+            nn.ReLU(inplace=True),
+            nn.Dropout2d(dropout),
+            nn.Conv2d(32, out_channels, 1),
+            nn.Sigmoid()
+        )
+        
+        # 对比学习投影头
+        self.proj_head = ProjectionHead(in_channels, proj_dim=128)
+    
+    def _make_upsample_block(self, in_ch: int, out_ch: int, dropout: float = 0.1) -> nn.Module:
+        return nn.Sequential(
+            nn.Upsample(scale_factor=2, mode='bilinear', align_corners=False),
+            nn.Conv2d(in_ch, out_ch, 3, padding=1),
+            nn.BatchNorm2d(out_ch),
+            nn.ReLU(inplace=True),
+            nn.Dropout2d(dropout),
+            nn.Conv2d(out_ch, out_ch, 3, padding=1),
+            nn.BatchNorm2d(out_ch),
+            nn.ReLU(inplace=True)
+        )
+    
+    def forward(self, rgb_features: List[torch.Tensor], noise_feat: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """
+        Args:
+            rgb_features: [shallow, middle, deep] RGB特征列表
+            noise_feat: 噪声特征 (B, noise_channels, 28, 28)
+        
+        Returns:
+            mask_pred: 篡改区域预测 (B, 1, 448, 448)
+            boundary_pred: 边界预测 (B, 1, 448, 448)
+            proj_feat: 对比学习特征 (B, 128)
+        """
+        # 融合多尺度RGB特征
+        x = torch.cat(rgb_features, dim=1)
+        x = self.rgb_fusion(x)  # (B, 768, 28, 28)
+        x = self.dropout(x)  # Dropout正则化
+        
+        # 噪声特征投影并融合
+        noise_proj = self.noise_proj(noise_feat)  # (B, 768, 28, 28)
+        x = self.cross_attn(x, noise_proj)  # 跨模态注意力融合
+        
+        # 对比学习特征（在融合后提取）
+        proj_feat = self.proj_head(x)
+        
+        # 边界检测分支
+        boundary_pred_small, boundary_feat = self.boundary_branch(x)
+        
+        # 融合边界特征到主分支
+        x = torch.cat([x, boundary_feat], dim=1)
+        x = self.boundary_fusion(x)
+        
+        # 渐进式上采样
+        x = self.up1(x)  # 56x56
+        x = self.up2(x)  # 112x112
+        x = self.attention1(x)
+        x = self.up3(x)  # 224x224
+        x = self.attention2(x)
+        x = self.up4(x)  # 448x448
+        
+        # 主输出
+        mask_pred = self.output_head(x)
+        
+        # 上采样边界预测到原始分辨率
+        boundary_pred = F.interpolate(boundary_pred_small, size=(448, 448), 
+                                       mode='bilinear', align_corners=False)
+        
+        return mask_pred, boundary_pred, proj_feat
+
+
+# ==================== 主模型 ====================
+
+class DINOv3ForgeryDetectorV2(nn.Module):
+    """基于DINOv3的篡改检测模型 V1.1
+    
+    特性：
+    - DINOv3骨干网络提取RGB特征
+    - SRM噪声分支提取篡改痕迹
+    - 跨模态注意力融合
+    - 边界检测辅助分支
+    - 对比学习增强特征区分度
+    """
+    
+    def __init__(
+        self,
+        backbone_name: str = 'timm/vit_base_patch16_dinov3.lvd1689m',
+        img_size: int = 448,
+        freeze_backbone: bool = True
+    ):
+        super().__init__()
+        
+        self.img_size = img_size
+        self.freeze_backbone = freeze_backbone
+        
+        # 加载DINOv3骨干网络
+        try:
+            self.backbone = timm.create_model(
+                backbone_name,
+                pretrained=True,
+                img_size=img_size,
+                num_classes=0
+            )
+        except Exception:
+            print(f"加载 {backbone_name} 失败，尝试使用 timm/vit_base_patch16_dinov3.lvd1689m")
+            self.backbone = timm.create_model(
+                'timm/vit_base_patch16_dinov3.lvd1689m',
+                pretrained=True,
+                img_size=img_size,
+                num_classes=0
+            )
+        
+        self.embed_dim = self.backbone.embed_dim
+        
+        if freeze_backbone:
+            for param in self.backbone.parameters():
+                param.requires_grad = False
+        
+        # 噪声分支
+        self.noise_branch = NoiseBranch(out_channels=192)
+        
+        # 解码器（带噪声融合）
+        self.decoder = FeaturePyramidDecoderWithNoise(
+            in_channels=self.embed_dim,
+            noise_channels=192,
+            out_channels=1
+        )
+        
+        self.patch_size = self.backbone.patch_embed.patch_size[0]
+        self.num_patches = (img_size // self.patch_size) ** 2
+        self.feature_size = img_size // self.patch_size
+        
+        self.features = {}
+        self._register_hooks()
+    
+    def _register_hooks(self):
+        blocks = self.backbone.blocks
+        num_blocks = len(blocks)
+        
+        self.shallow_idx = num_blocks // 3
+        self.middle_idx = 2 * num_blocks // 3
+        self.deep_idx = num_blocks - 1
+        
+        def get_hook(name):
+            def hook(module, input, output):
+                self.features[name] = output
+            return hook
+        
+        blocks[self.shallow_idx].register_forward_hook(get_hook('shallow'))
+        blocks[self.middle_idx].register_forward_hook(get_hook('middle'))
+        blocks[self.deep_idx].register_forward_hook(get_hook('deep'))
+    
+    def extract_multi_scale_features(self, x: torch.Tensor) -> List[torch.Tensor]:
+        B = x.shape[0]
+        self.features = {}
+        _ = self.backbone.forward_features(x)
+        
+        processed_features = []
+        for name in ['shallow', 'middle', 'deep']:
+            feat = self.features[name]
+            
+            if feat.dim() == 3:
+                expected_patches = self.feature_size * self.feature_size
+                if feat.shape[1] == expected_patches + 1:
+                    feat = feat[:, 1:, :]
+                elif feat.shape[1] != expected_patches:
+                    feat = feat[:, -expected_patches:, :]
+                
+                feat = feat.transpose(1, 2).reshape(B, self.embed_dim, self.feature_size, self.feature_size)
+            
+            processed_features.append(feat)
+        
+        return processed_features
+    
+    def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """
+        前向传播
+        
+        Args:
+            x: 输入图像 (B, 3, 448, 448)
+        
+        Returns:
+            mask_pred: 篡改区域预测 (B, 1, 448, 448)
+            boundary_pred: 边界预测 (B, 1, 448, 448)
+            proj_feat: 对比学习特征 (B, 128)
+        """
+        # RGB特征
+        rgb_features = self.extract_multi_scale_features(x)
+        
+        # 噪声特征
+        noise_feat = self.noise_branch(x)
+        
+        # 解码
+        mask_pred, boundary_pred, proj_feat = self.decoder(rgb_features, noise_feat)
+        
+        return mask_pred, boundary_pred, proj_feat
+
+
+# ==================== 损失函数 ====================
+
+def dice_loss(pred: torch.Tensor, target: torch.Tensor, smooth: float = 1.0) -> torch.Tensor:
+    pred_flat = pred.view(-1)
+    target_flat = target.view(-1)
+    intersection = (pred_flat * target_flat).sum()
+    union = pred_flat.sum() + target_flat.sum()
+    dice = (2. * intersection + smooth) / (union + smooth)
+    return 1 - dice
+
+
+def focal_loss(pred: torch.Tensor, target: torch.Tensor, alpha: float = 0.75, gamma: float = 2.0) -> torch.Tensor:
+    """
+    Focal Loss - 解决类别不平衡问题
+    对难分类样本（预测概率低的正样本）给予更高权重
+    
+    Args:
+        pred: 预测概率 (B, 1, H, W)
+        target: 真值掩码 (B, 1, H, W)
+        alpha: 正样本权重（篡改区域通常较少，给更高权重）
+        gamma: 聚焦参数，越大越关注难分类样本
+    """
+    eps = 1e-7
+    pred = torch.clamp(pred, eps, 1 - eps)
+    
+    # 计算focal weight
+    pt = pred * target + (1 - pred) * (1 - target)  # p_t
+    focal_weight = (1 - pt) ** gamma
+    
+    # alpha权重：正样本用alpha，负样本用1-alpha
+    alpha_weight = alpha * target + (1 - alpha) * (1 - target)
+    
+    # BCE
+    bce = -target * torch.log(pred) - (1 - target) * torch.log(1 - pred)
+    
+    # Focal Loss
+    loss = alpha_weight * focal_weight * bce
+    return loss.mean()
+
+
+def ce_loss(pred: torch.Tensor, target: torch.Tensor, label_smoothing: float = 0.1) -> torch.Tensor:
+    """
+    带Label Smoothing的交叉熵损失
+    
+    Args:
+        pred: 预测概率 (B, 1, H, W)
+        target: 真值掩码 (B, 1, H, W)
+        label_smoothing: 平滑系数，0.1表示标签从0/1变为0.05/0.95
+    """
+    eps = 1e-7
+    pred = torch.clamp(pred, eps, 1 - eps)
+    
+    # Label Smoothing: 将硬标签软化
+    # 0 -> smoothing/2, 1 -> 1 - smoothing/2
+    if label_smoothing > 0:
+        target = target * (1 - label_smoothing) + label_smoothing / 2
+    
+    ce = -target * torch.log(pred) - (1 - target) * torch.log(1 - pred)
+    return ce.mean()
+
+
+def boundary_loss(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+    """边界损失 - 使用Sobel算子提取边界"""
+    sobel_x = torch.tensor([[-1, 0, 1], [-2, 0, 2], [-1, 0, 1]], 
+                           dtype=torch.float32, device=target.device).view(1, 1, 3, 3)
+    sobel_y = torch.tensor([[-1, -2, -1], [0, 0, 0], [1, 2, 1]], 
+                           dtype=torch.float32, device=target.device).view(1, 1, 3, 3)
+    
+    edge_x = F.conv2d(target, sobel_x, padding=1)
+    edge_y = F.conv2d(target, sobel_y, padding=1)
+    target_boundary = torch.sqrt(edge_x ** 2 + edge_y ** 2)
+    target_boundary = (target_boundary > 0.1).float()
+    
+    bce = F.binary_cross_entropy(pred, target_boundary)
+    d_loss = dice_loss(pred, target_boundary)
+    
+    return 0.5 * bce + 0.5 * d_loss
+
+
+def contrastive_loss(proj_feat: torch.Tensor, target: torch.Tensor, temperature: float = 0.1) -> torch.Tensor:
+    """
+    像素级对比损失 - 让篡改区域和真实区域的特征更可分
+    
+    Args:
+        proj_feat: 投影特征 (B, 128)
+        target: 真值掩码 (B, 1, H, W)
+        temperature: 温度参数
+    """
+    B = proj_feat.shape[0]
+    if B < 2:
+        return torch.tensor(0.0, device=proj_feat.device)
+    
+    # 计算每个样本的篡改比例作为标签
+    forgery_ratio = target.view(B, -1).mean(dim=1)  # (B,)
+    
+    # 将样本分为高篡改和低篡改两类
+    labels = (forgery_ratio > 0.1).float()  # (B,)
+    
+    # 计算相似度矩阵
+    sim_matrix = torch.mm(proj_feat, proj_feat.t()) / temperature  # (B, B)
+    
+    # 创建正样本掩码（同类样本）
+    labels = labels.unsqueeze(1)
+    pos_mask = (labels == labels.t()).float()
+    neg_mask = 1 - pos_mask
+    
+    # 移除对角线
+    eye = torch.eye(B, device=proj_feat.device)
+    pos_mask = pos_mask * (1 - eye)
+    neg_mask = neg_mask * (1 - eye)
+    
+    # 如果没有正样本对，返回0
+    if pos_mask.sum() == 0:
+        return torch.tensor(0.0, device=proj_feat.device)
+    
+    # InfoNCE损失
+    exp_sim = torch.exp(sim_matrix)
+    
+    # 正样本相似度
+    pos_sim = (exp_sim * pos_mask).sum(dim=1)
+    
+    # 所有样本相似度（除自己）
+    all_sim = (exp_sim * (1 - eye)).sum(dim=1)
+    
+    # 避免除零
+    loss = -torch.log(pos_sim / (all_sim + 1e-8) + 1e-8)
+    loss = loss[pos_mask.sum(dim=1) > 0].mean()
+    
+    return loss if not torch.isnan(loss) else torch.tensor(0.0, device=proj_feat.device)
+
+
+class AdaptiveLossWeights(nn.Module):
+    """自适应损失权重 - 基于不确定性加权"""
+    
+    def __init__(self, num_losses: int = 4):
+        super().__init__()
+        # 可学习的log方差参数（初始化为0，对应权重为1）
+        self.log_vars = nn.Parameter(torch.zeros(num_losses))
+    
+    def forward(self, losses: List[torch.Tensor]) -> Tuple[torch.Tensor, List[float]]:
+        """
+        Args:
+            losses: 各项损失列表
+        Returns:
+            total_loss: 加权总损失
+            weights: 当前权重列表
+        """
+        total_loss = 0
+        weights = []
+        
+        for i, loss in enumerate(losses):
+            # 权重 = 1 / (2 * exp(log_var))
+            # 损失 = loss / (2 * exp(log_var)) + log_var / 2
+            precision = torch.exp(-self.log_vars[i])
+            total_loss += precision * loss + self.log_vars[i] * 0.5
+            weights.append(precision.item())
+        
+        return total_loss, weights
+
+
+class CombinedLossWithBoundary(nn.Module):
+    """自适应组合损失（CE + Dice + Boundary + Contrastive）
+    
+    使用不确定性加权自动学习各损失的权重
+    """
+    
+    def __init__(self, adaptive: bool = True):
+        super().__init__()
+        self.adaptive = adaptive
+        
+        if adaptive:
+            # 自适应权重（4个损失：CE, Dice, Boundary, Contrastive）
+            self.adaptive_weights = AdaptiveLossWeights(num_losses=4)
+        else:
+            # 固定权重
+            self.ce_weight = 0.35
+            self.dice_weight = 0.35
+            self.boundary_weight = 0.2
+            self.contrastive_weight = 0.1
+    
+    def forward(
+        self, 
+        mask_pred: torch.Tensor, 
+        boundary_pred: torch.Tensor,
+        proj_feat: torch.Tensor,
+        target: torch.Tensor
+    ) -> Tuple[torch.Tensor, dict]:
+        """
+        计算组合损失
+        
+        Args:
+            mask_pred: 篡改区域预测 (B, 1, H, W)
+            boundary_pred: 边界预测 (B, 1, H, W)
+            proj_feat: 对比学习特征 (B, 128)
+            target: 真值掩码 (B, 1, H, W)
+        
+        Returns:
+            total_loss: 总损失
+            loss_dict: 各项损失的字典
+        """
+        # 计算各项损失 - 使用Focal Loss替代CE Loss解决类别不平衡
+        f_loss = focal_loss(mask_pred, target, alpha=0.75, gamma=2.0)
+        d_loss = dice_loss(mask_pred, target)
+        b_loss = boundary_loss(boundary_pred, target)
+        con_loss = contrastive_loss(proj_feat, target)
+        
+        if self.adaptive:
+            # 自适应加权
+            losses = [f_loss, d_loss, b_loss, con_loss]
+            total_loss, weights = self.adaptive_weights(losses)
+            
+            loss_dict = {
+                'focal': f_loss.item(),
+                'dice': d_loss.item(),
+                'boundary': b_loss.item(),
+                'contrastive': con_loss.item(),
+                'total': total_loss.item(),
+                'w_focal': weights[0],
+                'w_dice': weights[1],
+                'w_boundary': weights[2],
+                'w_contrastive': weights[3]
+            }
+        else:
+            # 固定权重
+            mask_loss = self.ce_weight * f_loss + self.dice_weight * d_loss
+            total_loss = mask_loss + self.boundary_weight * b_loss + self.contrastive_weight * con_loss
+            
+            loss_dict = {
+                'focal': f_loss.item(),
+                'dice': d_loss.item(),
+                'boundary': b_loss.item(),
+                'contrastive': con_loss.item(),
+                'total': total_loss.item()
+            }
+        
+        return total_loss, loss_dict
+
+
+# ==================== CRF 后处理 ====================
+
+class CRFPostProcessor:
+    """
+    CRF (条件随机场) 后处理器
+    使用全连接CRF优化预测边界，结合图像颜色和空间信息
+    """
+    
+    def __init__(
+        self,
+        bilateral_weight: float = 10.0,
+        bilateral_spatial_sigma: float = 80.0,
+        bilateral_color_sigma: float = 13.0,
+        gaussian_weight: float = 3.0,
+        gaussian_spatial_sigma: float = 3.0,
+        iterations: int = 5
+    ):
+        """
+        Args:
+            bilateral_weight: 双边滤波权重（考虑颜色和空间）
+            bilateral_spatial_sigma: 双边滤波空间标准差
+            bilateral_color_sigma: 双边滤波颜色标准差
+            gaussian_weight: 高斯滤波权重（仅空间）
+            gaussian_spatial_sigma: 高斯滤波空间标准差
+            iterations: CRF迭代次数
+        """
+        self.bilateral_weight = bilateral_weight
+        self.bilateral_spatial_sigma = bilateral_spatial_sigma
+        self.bilateral_color_sigma = bilateral_color_sigma
+        self.gaussian_weight = gaussian_weight
+        self.gaussian_spatial_sigma = gaussian_spatial_sigma
+        self.iterations = iterations
+    
+    def __call__(
+        self, 
+        image: np.ndarray, 
+        mask_pred: np.ndarray
+    ) -> np.ndarray:
+        """
+        使用CRF优化预测掩码
+        
+        Args:
+            image: 原始图像 (H, W, 3), uint8, RGB格式
+            mask_pred: 预测掩码 (H, W), float32, 范围[0, 1]
+        
+        Returns:
+            refined_mask: 优化后的掩码 (H, W), float32, 范围[0, 1]
+        """
+        try:
+            import pydensecrf.densecrf as dcrf
+            from pydensecrf.utils import unary_from_softmax
+        except ImportError:
+            print("警告: pydensecrf未安装，跳过CRF后处理")
+            print("安装命令: pip install pydensecrf")
+            return mask_pred
+        
+        h, w = mask_pred.shape
+        
+        # 转换为概率分布 (2, H*W)
+        prob_fg = mask_pred.flatten()
+        prob_bg = 1 - prob_fg
+        probs = np.stack([prob_bg, prob_fg], axis=0)
+        
+        # 创建CRF模型
+        d = dcrf.DenseCRF2D(w, h, 2)
+        
+        # 设置一元势能（来自模型预测）
+        U = unary_from_softmax(probs)
+        d.setUnaryEnergy(U)
+        
+        # 添加成对势能 - 高斯核（仅空间）
+        d.addPairwiseGaussian(
+            sxy=self.gaussian_spatial_sigma,
+            compat=self.gaussian_weight
+        )
+        
+        # 添加成对势能 - 双边核（空间+颜色）
+        if image is not None:
+            # 确保图像格式正确
+            if image.dtype != np.uint8:
+                image = (image * 255).astype(np.uint8)
+            
+            d.addPairwiseBilateral(
+                sxy=self.bilateral_spatial_sigma,
+                srgb=self.bilateral_color_sigma,
+                rgbim=image,
+                compat=self.bilateral_weight
+            )
+        
+        # 推理
+        Q = d.inference(self.iterations)
+        
+        # 提取前景概率
+        refined_mask = np.array(Q[1]).reshape(h, w)
+        
+        return refined_mask.astype(np.float32)
+
+
+# 兼容接口
+DINOv3ForgeryDetector = DINOv3ForgeryDetectorV2
+CombinedLoss = CombinedLossWithBoundary
+
+
+if __name__ == '__main__':
+    # 测试模型
+    model = DINOv3ForgeryDetectorV2(img_size=448, freeze_backbone=True)
+    
+    x = torch.randn(2, 3, 448, 448)
+    
+    with torch.no_grad():
+        mask_pred, boundary_pred, proj_feat = model(x)
+    
+    print(f"输入形状: {x.shape}")
+    print(f"掩码输出形状: {mask_pred.shape}")
+    print(f"边界输出形状: {boundary_pred.shape}")
+    print(f"对比特征形状: {proj_feat.shape}")
+    print(f"掩码输出范围: [{mask_pred.min():.4f}, {mask_pred.max():.4f}]")
+    
+    total_params = sum(p.numel() for p in model.parameters())
+    trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    print(f"总参数: {total_params:,}")
+    print(f"可训练参数: {trainable_params:,}")

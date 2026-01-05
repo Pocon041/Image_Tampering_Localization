@@ -1,0 +1,38 @@
+# 消融实验配置文件
+
+# 数据配置
+data:
+  train_dir: './casia2'  # CASIA2.0训练（当前目录）
+  test_dir: './casia1'   # CASIA1.0测试（跨数据集）
+  patch_size: 64
+  stride: 32
+  max_train_images: 300  # 调整以控制实验时间
+  max_test_images: 100
+  balance_ratio: 1.5
+
+# 输出配置
+output:
+  dir: 'ablation_results'
+  save_csv: true
+  save_yaml: true
+  generate_plots: true
+  generate_report: true
+
+# 实验配置
+experiment:
+  # 特征组合（自动生成所有2^5=32种组合）
+  features: ['rgb', 'freq', 'texture', 'noise', 'edge']
+  
+  # 分类器类型
+  models: ['svm', 'rf', 'xgboost', 'lightgbm']
+  
+  # 评估指标
+  metrics: ['f1', 'auc', 'precision', 'recall', 'accuracy']
+
+# 可视化配置
+visualization:
+  heatmap: true          # 模型×特征热图
+  top10_bars: true       # Top 10柱状图
+  scatter_dim: true      # 特征维度散点图
+  radar_contribution: true  # 特征贡献雷达图
+  dpi: 300

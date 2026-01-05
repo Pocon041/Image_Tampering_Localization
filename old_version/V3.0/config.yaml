@@ -1,0 +1,88 @@
+# 图像篡改检测配置文件
+# 用于替代硬编码路径和超参数
+
+# 数据路径配置
+data:
+  train_dir: "../casia2"  # 训练数据集路径
+  val_dir: "../casia1"    # 验证数据集路径
+  img_size: 448           # 图像尺寸
+
+# 模型配置
+model:
+  backbone_name: "timm/vit_base_patch16_dinov3.lvd1689m"
+  freeze_backbone: true
+  
+  # 消融实验开关（基于实验结果优化）
+  use_texture: false       # 禁用纹理分支（Epoch 6崩溃，不稳定）
+  use_dct: false            # 启用DCT（F1+3.7%, AUC+0.9%，最佳模块）
+  use_multiscale_edge: false  # 禁用多尺度边缘（速度降低77%，性价比低）
+  use_cbp: false           # 禁用CBP，使用空间语义门控+可学习加权融合（SOTA认证方案）
+
+# 训练配置
+training:
+  batch_size: 8
+  num_epochs: 50
+  learning_rate: 5e-5  # 降低学习率支持后期精细调整
+  weight_decay: 3e-4
+  early_stopping_patience: 10
+  min_lr: 1e-7  # 添加最小学习率
+  
+  # 优化器选择：lion 或 adamw
+  optimizer: "adamw"  # 默认使用 adamw（更稳定）
+  
+  # 学习率调度
+  warmup_epochs: 5
+  min_lr: 1e-6
+  
+  # 指标计算间隔
+  metric_interval: 2  # 每 2 个 epoch 计算一次 F1/AUC
+
+# 损失函数配置
+loss:
+  adaptive: false             # 禁用自适应权重（改为固定权重，更稳定）
+  use_adaptive_focal: true
+  use_hausdorff: false
+  two_stage: true             # 是否使用 Two-Stage 训练
+
+# 输出配置
+output:
+  checkpoint_dir: "./checkpoints"
+  log_dir: "./logs"
+  result_dir: "./results"
+
+# 消融实验配置（预定义）
+ablation:
+  baseline:
+    # Baseline: 仅 DINOv3 + UperNet
+    use_texture: false
+    use_dct: false
+    use_multiscale_edge: false
+    use_cbp: false
+  
+  add_texture:
+    # Baseline + BayarConv 纹理分支
+    use_texture: true
+    use_dct: false
+    use_multiscale_edge: false
+    use_cbp: false
+  
+  add_dct:
+    # Baseline + BayarConv + 局部 DCT
+    use_texture: true
+    use_dct: true
+    use_multiscale_edge: false
+    use_cbp: false
+  
+  add_edge:
+    # Baseline + BayarConv + DCT + 多尺度边缘
+    use_texture: true
+    use_dct: true
+    use_multiscale_edge: true
+    use_cbp: false
+  
+  full:
+    # 完整模型
+    use_texture: true
+    use_dct: true
+    use_multiscale_edge: true
+    use_cbp: true
